@@ -1,13 +1,4 @@
 --!strict
--- Vellum: ink-styled and flat UI for Roblox. Require from a LocalScript.
--- Tabs, sections and a tabless window's Content share the same widget methods.
--- Use Layout = "Panel" for tabless windows. HUD stays visible when the window is hidden.
--- Widget Set(value, silent) calls Callback on change unless silent is true.
--- Input commits on focus loss; Slider reports changes while dragging; Dropdown:Set(nil) clears it.
--- Progress accepts 0..100. A notification with Duration <= 0 stays until dismissed.
--- Dropdowns open in a floating overlay so they are never clipped by a ScrollingFrame.
--- Sections collapse, windows shade and resize, HUD keeps its own saved position.
-
 local Players = game:GetService("Players")
 local RunService = game:GetService("RunService")
 local TweenService = game:GetService("TweenService")
@@ -119,6 +110,7 @@ export type KeybindOptions = {
 	Callback: ((Keybind) -> ())?,
 }
 export type ProgressOptions = { Text: string, Default: number? }
+export type ConfigValues = { [string]: any }
 
 export type Handle = { Instance: GuiObject, Destroy: (self: Handle) -> () }
 export type ValueHandle<T> = {
@@ -199,6 +191,8 @@ export type Window = {
 	SetSize: (self: Window, size: Vector2) -> (),
 	SetInk: (self: Window, options: InkOptions) -> (),
 	SetTheme: (self: Window, options: ThemeOptions?) -> (),
+	SaveConfig: (self: Window, name: string, values: ConfigValues) -> boolean,
+	LoadConfig: (self: Window, name: string) -> ConfigValues?,
 	Notify: (self: Window, options: NoticeOptions) -> Handle,
 	Destroy: (self: Window) -> (),
 }
@@ -473,13 +467,22 @@ local function bounded(value: number?, fallback: number, min: number, max: numbe
 	return if value ~= nil and finite(value) then math.clamp(value, min, max) else fallback
 end
 
--- Window positions live in the executor workspace as vellum_layout.json.
--- Executors expose readfile/writefile on their global environment; plain Roblox
--- does not, so persistence quietly becomes a no-op there.
-type FileBridge = { Read: (string) -> string?, Write: (string, string) -> () }
+-- Files stay inside a title folder; plain Roblox has no file API.
+type FileBridge = { Read: (string) -> string?, Write: (string, string) -> boolean, EnsureFolder: (string) -> () }
 type SavedLayout = { [string]: any }
+type SettingValue = string | number | boolean
+type SettingsValues = { [string]: SettingValue? }
+type SavedSettings = { Windows: { [string]: SettingsValues } }
+type WindowStorage = {
+	Files: FileBridge?,
+	ConfigFolder: string,
+	LayoutPath: string,
+	Layout: SavedLayout,
+	SettingsPath: string,
+	Settings: SavedSettings,
+	Preferences: SettingsValues,
+}
 
-local LAYOUT_FILE = "vellum_layout.json"
 local LAYOUT_FORMAT = 1
 local LAYOUT_SAVE_DELAY = 0.2
 
@@ -502,7 +505,8 @@ local function fileBridge(): FileBridge?
 	bridgeProbed = true
 	local environment = executorEnvironment()
 	local readFile, writeFile, fileExists = environment.readfile, environment.writefile, environment.isfile
-	if type(readFile) ~= "function" or type(writeFile) ~= "function" then return nil end
+	local makeFolder, folderExists = environment.makefolder, environment.isfolder
+	if type(readFile) ~= "function" or type(writeFile) ~= "function" or type(makeFolder) ~= "function" then return nil end
 	bridge = {
 		Read = function(path: string): string?
 			if type(fileExists) == "function" then
@@ -512,34 +516,67 @@ local function fileBridge(): FileBridge?
 			local ok, content = pcall(readFile, path)
 			return if ok and type(content) == "string" then content else nil
 		end,
-		Write = function(path: string, content: string)
-			pcall(writeFile, path, content)
+		Write = function(path: string, content: string): boolean
+			local ok, result = pcall(writeFile, path, content)
+			return ok and result ~= false
+		end,
+		EnsureFolder = function(path: string)
+			if type(folderExists) == "function" then
+				local ok, present = pcall(folderExists, path)
+				if ok and present == true then return end
+			end
+			pcall(makeFolder, path)
 		end,
 	}
 	return bridge
 end
 
-local layout: SavedLayout? = nil
-
-local function layoutData(): SavedLayout
-	if layout then return layout end
-	local data: SavedLayout = { Format = LAYOUT_FORMAT }
-	local files = fileBridge()
-	local content = if files then files.Read(LAYOUT_FILE) else nil
-	if content then
-		local ok, decoded = pcall(HttpService.JSONDecode, HttpService, content)
-		if ok and type(decoded) == "table" then
-			for key, value in pairs(decoded :: SavedLayout) do
-				if type(key) == "string" and type(value) == "table" then data[key] = value end
-			end
-		end
+local function pathPart(value: string): string
+	local function escape(character: string): string
+		return string.format("%%%02X", string.byte(character))
 	end
-	layout = data
+	-- Encode forbidden bytes rather than replacing them with a shared placeholder.
+	local part = value:gsub('[%%<>:"/\\|?*%c]', escape):gsub("[. ]+$", function(suffix)
+		return (suffix:gsub(".", escape))
+	end)
+	local stem = (part:match("^[^.]*") or ""):gsub(" +$", ""):upper()
+	local port = stem:match("^COM(.+)$") or stem:match("^LPT(.+)$")
+	if part == "" or stem == "CON" or stem == "PRN" or stem == "AUX" or stem == "NUL"
+		or stem == "CONIN$" or stem == "CONOUT$"
+		or (port and (port:match("^[1-9]$") or port == "\u{00B9}" or port == "\u{00B2}" or port == "\u{00B3}")) then
+		return "%_" .. part
+	end
+	return part
+end
+
+local function readJson(files: FileBridge?, path: string): Properties?
+	local content = if files then files.Read(path) else nil
+	if not content then return nil end
+	local ok, decoded = pcall(HttpService.JSONDecode, HttpService, content)
+	return if ok and type(decoded) == "table" then decoded else nil
+end
+
+local function writeJson(files: FileBridge?, path: string, value: unknown): boolean
+	if not files then return false end
+	local ok, encoded = pcall(HttpService.JSONEncode, HttpService, value)
+	return ok and type(encoded) == "string" and files.Write(path, encoded)
+end
+
+local layoutCache: { [string]: SavedLayout } = {}
+
+local function layoutData(files: FileBridge?, path: string): SavedLayout
+	local cached = layoutCache[path]
+	if cached then return cached end
+	local data: SavedLayout = { Format = LAYOUT_FORMAT }
+	for key, value in readJson(files, path) or {} do
+		if type(key) == "string" and type(value) == "table" then data[key] = value end
+	end
+	layoutCache[path] = data
 	return data
 end
 
-local function savedPosition(key: string): UDim2?
-	local record = layoutData()[key]
+local function savedPosition(storage: WindowStorage, key: string): UDim2?
+	local record = storage.Layout[key]
 	if type(record) ~= "table" then return nil end
 	local x, y = (record :: SavedLayout).X, (record :: SavedLayout).Y
 	if type(x) ~= "table" or type(y) ~= "table" then return nil end
@@ -549,8 +586,8 @@ local function savedPosition(key: string): UDim2?
 	return UDim2.new(math.clamp(scaleX, 0, 1), offsetX, math.clamp(scaleY, 0, 1), offsetY)
 end
 
-local function storePosition(key: string, position: UDim2)
-	local data = layoutData()
+local function storePosition(storage: WindowStorage, key: string, position: UDim2)
+	local data = storage.Layout
 	local previous = data[key]
 	if type(previous) == "table" then
 		local x, y = (previous :: SavedLayout).X, (previous :: SavedLayout).Y
@@ -564,17 +601,9 @@ local function storePosition(key: string, position: UDim2)
 		X = { Scale = position.X.Scale, Offset = position.X.Offset },
 		Y = { Scale = position.Y.Scale, Offset = position.Y.Offset },
 	}
-	local files = fileBridge()
-	if not files then return end
-	local ok, encoded = pcall(HttpService.JSONEncode, HttpService, data)
-	if ok and type(encoded) == "string" then files.Write(LAYOUT_FILE, encoded) end
+	if storage.Files and not writeJson(storage.Files, storage.LayoutPath, data) then data[key] = previous end
 end
 
-type SettingValue = string | number | boolean
-type SettingsValues = { [string]: SettingValue? }
-type SavedSettings = { Windows: { [string]: SettingsValues }, Legacy: SettingsValues }
-
-local SETTINGS_FILE = "vellum_settings.json"
 local SETTINGS_COLORS = {
 	{ Key = "Accent", Label = "Accent", Role = "Violet" },
 	{ Key = "AccentLight", Label = "Highlight", Role = "Bright" },
@@ -587,58 +616,72 @@ local SETTINGS_COLORS = {
 	{ Key = "Success", Label = "Success", Role = "Success" },
 	{ Key = "Warning", Label = "Warning", Role = "Warning" },
 }
-local settingsCache: SavedSettings? = nil
+local settingsCache: { [string]: SavedSettings } = {}
 
-local function settingsData(): SavedSettings
-	if settingsCache then return settingsCache end
-	local data: SavedSettings = { Windows = {}, Legacy = {} }
-	local files = fileBridge()
-	local content = if files then files.Read(SETTINGS_FILE) else nil
-	if content then
-		local ok, decoded = pcall(HttpService.JSONDecode, HttpService, content)
-		if ok and type(decoded) == "table" then
-			local raw = decoded :: Properties
-			if type(raw.Windows) == "table" then
-				for key, entry in raw.Windows do
-					if type(key) == "string" and type(entry) == "table" then
-						local values: SettingsValues = {}
-						for field, value in entry do
-							if type(field) == "string" and (type(value) == "string" or type(value) == "boolean"
-								or (type(value) == "number" and finite(value))) then values[field] = value end
-						end
-						data.Windows[key] = values
-					end
+local function settingsData(files: FileBridge?, path: string): SavedSettings
+	local cached = settingsCache[path]
+	if cached then return cached end
+	local data: SavedSettings = { Windows = {} }
+	local decoded = readJson(files, path)
+	if decoded and type(decoded.Windows) == "table" then
+		for key, entry in decoded.Windows do
+			if type(key) == "string" and type(entry) == "table" then
+				local values: SettingsValues = {}
+				for field, value in entry do
+					if type(field) == "string" and (type(value) == "string" or type(value) == "boolean"
+						or (type(value) == "number" and finite(value))) then values[field] = value end
 				end
+				data.Windows[key] = values
 			end
-			-- The first settings panel used one global set of overrides for tabbed windows.
-			local legacy = if type(raw.Legacy) == "table" then raw.Legacy else raw
-			if type(legacy.Accent) == "string" then data.Legacy.Accent = legacy.Accent end
-			for _, field in { "SurfaceTransparency", "BorderTransparency" } do
-				local value = legacy[field]
-				if type(value) == "number" and finite(value) then data.Legacy[field] = value end
-			end
-			if type(legacy.Decorations) == "boolean" then data.Legacy.Decorations = legacy.Decorations end
 		end
 	end
-	settingsCache = data
+	settingsCache[path] = data
 	return data
 end
 
-local function windowSettings(key: string, useLegacy: boolean): SettingsValues
-	local data = settingsData()
-	local values = data.Windows[key]
-	if not values then
-		values = if useLegacy then table.clone(data.Legacy) else {}
-		data.Windows[key] = values
+local function openStorage(title: string, key: string): WindowStorage
+	local files = fileBridge()
+	local folder = pathPart(title)
+	local configFolder = folder .. "/configs"
+	if files then
+		files.EnsureFolder(folder)
+		files.EnsureFolder(configFolder)
 	end
-	return values
+
+	local layoutPath = folder .. "/layout.json"
+	local layout = layoutData(files, layoutPath)
+	local hudKey = key .. ":hud"
+	if files and (type(layout[key]) ~= "table" or layout[hudKey] == nil) then
+		local legacy = layoutData(files, "vellum_layout.json")
+		local changed = false
+		for _, slot in { key, hudKey } do
+			if type(layout[slot]) ~= "table" and type(legacy[slot]) == "table" then
+				layout[slot] = legacy[slot]
+				changed = true
+			end
+		end
+		if changed then writeJson(files, layoutPath, layout) end
+	end
+
+	local settingsPath = folder .. "/settings.json"
+	local settings = settingsData(files, settingsPath)
+	local preferences = settings.Windows[key]
+	if not preferences then
+		-- Migrate only data associated with this key, not the old global theme.
+		local previous = if files then settingsData(files, "vellum_settings.json").Windows[key] else nil
+		preferences = if previous then table.clone(previous) else {}
+		settings.Windows[key] = preferences
+		writeJson(files, settingsPath, settings)
+	end
+	return {
+		Files = files, ConfigFolder = configFolder,
+		LayoutPath = layoutPath, Layout = layout,
+		SettingsPath = settingsPath, Settings = settings, Preferences = preferences,
+	}
 end
 
-local function storeSettings()
-	local files = fileBridge()
-	if not files then return end
-	local ok, encoded = pcall(HttpService.JSONEncode, HttpService, settingsData())
-	if ok and type(encoded) == "string" then files.Write(SETTINGS_FILE, encoded) end
+local function storeSettings(storage: WindowStorage?)
+	if storage then writeJson(storage.Files, storage.SettingsPath, storage.Settings) end
 end
 
 local function parseHexColor(hex: string): Color3?
@@ -2566,8 +2609,9 @@ function Vellum.CreateWindow(selfOrOptions: (typeof(Vellum) | WindowOptions)?, o
 	local panelLayout = config.Layout == "Panel"
 	local title = config.Title or "vellum"
 	local subtitle = config.Subtitle or (if panelLayout then "" else "SKETCH UI / 01")
-	local persistKey = if config.Persist == false then nil else (config.PersistKey or title)
-	local preferences: SettingsValues = if persistKey then windowSettings(persistKey, not panelLayout) else {}
+	local persistKey = config.PersistKey or title
+	local storage = if config.Persist == false then nil else openStorage(title, persistKey)
+	local preferences: SettingsValues = if storage then storage.Preferences else {}
 	local flat = preferences.Style == "Flat" or (preferences.Style ~= "Ink" and config.Style == "Flat")
 	local hudConfig = config.HUD
 	local toggleKey = settingKey(preferences.ToggleKey, config.ToggleKey)
@@ -2611,10 +2655,10 @@ function Vellum.CreateWindow(selfOrOptions: (typeof(Vellum) | WindowOptions)?, o
 	local connections: { RBXScriptConnection } = {}
 	local pendingSettingsSave: thread? = nil
 	local function scheduleSettingsSave()
-		if not persistKey or pendingSettingsSave or not fileBridge() then return end
+		if not storage or not storage.Files or pendingSettingsSave then return end
 		pendingSettingsSave = task.delay(LAYOUT_SAVE_DELAY, function()
 			pendingSettingsSave = nil
-			storeSettings()
+			storeSettings(storage)
 		end)
 	end
 	local function savePreference(field: string, value: SettingValue?)
@@ -2627,11 +2671,10 @@ function Vellum.CreateWindow(selfOrOptions: (typeof(Vellum) | WindowOptions)?, o
 	end
 	local pendingSave: thread? = nil
 	local function savePosition()
-		local key = persistKey
-		if key then storePosition(key, box.Position) end
+		if storage then storePosition(storage, persistKey, box.Position) end
 	end
 	local function schedulePositionSave()
-		if not persistKey or pendingSave then return end
+		if not storage or pendingSave then return end
 		pendingSave = task.delay(LAYOUT_SAVE_DELAY, function()
 			pendingSave = nil
 			if not disposed then savePosition() end
@@ -2835,14 +2878,13 @@ function Vellum.CreateWindow(selfOrOptions: (typeof(Vellum) | WindowOptions)?, o
 	local launcher: TextButton? = nil
 	local hudHandle: HUDHandle? = nil
 	local hudIcon: TextLabel? = nil
-	local hudPersistKey: string? = if persistKey then persistKey .. ":hud" else nil
+	local hudPersistKey = persistKey .. ":hud"
 	local hudPendingSave: thread? = nil
 	local function saveHudPosition()
-		local key = hudPersistKey
-		if key and hudHandle then storePosition(key, hudHandle.Instance.Position) end
+		if storage and hudHandle then storePosition(storage, hudPersistKey, hudHandle.Instance.Position) end
 	end
 	local function scheduleHudSave()
-		if not hudPersistKey or hudPendingSave then return end
+		if not storage or hudPendingSave then return end
 		hudPendingSave = task.delay(LAYOUT_SAVE_DELAY, function()
 			hudPendingSave = nil
 			if not disposed then saveHudPosition() end
@@ -2883,8 +2925,8 @@ function Vellum.CreateWindow(selfOrOptions: (typeof(Vellum) | WindowOptions)?, o
 				if button.Parent then readout.Text = text end
 			end,
 		}
-		if hudPersistKey then
-			local previous = savedPosition(hudPersistKey)
+		if storage then
+			local previous = savedPosition(storage, hudPersistKey)
 			if previous then button.Position = previous end
 			table.insert(connections, button:GetPropertyChangedSignal("Position"):Connect(scheduleHudSave))
 		end
@@ -3218,7 +3260,7 @@ function Vellum.CreateWindow(selfOrOptions: (typeof(Vellum) | WindowOptions)?, o
 		if pendingSettingsSave then
 			task.cancel(pendingSettingsSave)
 			pendingSettingsSave = nil
-			storeSettings()
+			storeSettings(storage)
 		end
 		savePosition()
 		saveHudPosition()
@@ -3327,6 +3369,16 @@ function Vellum.CreateWindow(selfOrOptions: (typeof(Vellum) | WindowOptions)?, o
 			theme = {}
 		end
 		refreshTheme()
+	end
+
+	function window.SaveConfig(_self: Window, name: string, values: ConfigValues): boolean
+		if disposed or not storage or name == "" or type(values) ~= "table" then return false end
+		return writeJson(storage.Files, storage.ConfigFolder .. "/" .. pathPart(name) .. ".json", values)
+	end
+
+	function window.LoadConfig(_self: Window, name: string): ConfigValues?
+		if disposed or not storage or name == "" then return nil end
+		return readJson(storage.Files, storage.ConfigFolder .. "/" .. pathPart(name) .. ".json")
 	end
 
 	local redrawQueued = false
@@ -3443,7 +3495,7 @@ function Vellum.CreateWindow(selfOrOptions: (typeof(Vellum) | WindowOptions)?, o
 		end
 
 		local look = editor.Tab("Appearance")
-		if persistKey then
+		if storage then
 			local function selectedStyle(): string
 				local style = preferences.Style
 				return if style == "Ink" or style == "Flat" then style else "Window default"
@@ -3645,12 +3697,12 @@ function Vellum.CreateWindow(selfOrOptions: (typeof(Vellum) | WindowOptions)?, o
 
 	gui.Parent = parent
 	syncBackdrop()
-	if persistKey then
-		local previous = savedPosition(persistKey)
+	if storage then
+		local previous = savedPosition(storage, persistKey)
 		if previous then box.Position = previous end
 	end
 	fit()
-	if persistKey then
+	if storage then
 		table.insert(connections, box:GetPropertyChangedSignal("Position"):Connect(schedulePositionSave))
 	end
 	return window
