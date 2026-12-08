@@ -1,4 +1,14 @@
 --!strict
+-- Vellum: ink-styled and flat UI for Roblox. Require from a LocalScript.
+-- Tabs, sections and a tabless window's Content share the same widget methods.
+-- Use Layout = "Panel" for tabless windows. HUD stays visible when the window is hidden.
+-- Widget Set(value, silent) calls Callback on change unless silent is true.
+-- Input commits on focus loss; Slider reports changes while dragging; Dropdown:Set(nil) clears it.
+-- Progress accepts 0..100. A notification with Duration <= 0 stays until dismissed.
+-- Dropdowns open in a floating overlay so they are never clipped by a ScrollingFrame.
+-- Sections collapse, windows shade and resize, HUD keeps its own saved position.
+-- layout.json (positions), settings.json (theme, size, active tab) and config.json (every widget value).
+
 local Players = game:GetService("Players")
 local RunService = game:GetService("RunService")
 local TweenService = game:GetService("TweenService")
@@ -42,7 +52,6 @@ export type WindowOptions = {
 	Motion: boolean?,
 	Ink: InkOptions?,
 	Theme: ThemeOptions?,
-	Persist: boolean?,
 	PersistKey: string?,
 }
 export type Tone = "Info" | "Success" | "Warning"
@@ -61,6 +70,7 @@ export type ButtonOptions = {
 }
 export type ToggleOptions = {
 	Text: string,
+	Id: string?,
 	Default: boolean?,
 	Checkbox: boolean?,
 	Hint: string?,
@@ -68,6 +78,7 @@ export type ToggleOptions = {
 }
 export type SliderOptions = {
 	Text: string,
+	Id: string?,
 	Min: number?,
 	Max: number?,
 	Step: number?,
@@ -79,6 +90,7 @@ export type SliderOptions = {
 }
 export type InputOptions = {
 	Text: string?,
+	Id: string?,
 	Default: string?,
 	Placeholder: string?,
 	Multiline: boolean?,
@@ -88,6 +100,7 @@ export type InputOptions = {
 }
 export type DropdownOptions = {
 	Text: string,
+	Id: string?,
 	Options: { string },
 	Default: string?,
 	Placeholder: string?,
@@ -96,6 +109,7 @@ export type DropdownOptions = {
 }
 export type MultiDropdownOptions = {
 	Text: string,
+	Id: string?,
 	Options: { string },
 	Default: { string }?,
 	Placeholder: string?,
@@ -105,11 +119,12 @@ export type MultiDropdownOptions = {
 export type Keybind = { Key: Enum.KeyCode?, Button: Enum.UserInputType? }
 export type KeybindOptions = {
 	Text: string,
+	Id: string?,
 	Default: Keybind?,
 	Hint: string?,
 	Callback: ((Keybind) -> ())?,
 }
-export type ProgressOptions = { Text: string, Default: number? }
+export type ProgressOptions = { Text: string, Id: string?, Default: number? }
 export type ConfigValues = { [string]: any }
 
 export type Handle = { Instance: GuiObject, Destroy: (self: Handle) -> () }
@@ -210,6 +225,12 @@ type Paint = { Values: PaintValues, Tween: Tween? }
 type Tint = (string, number) -> ()
 type PointerUpdate = (Vector2) -> ()
 type BeginGesture = (GuiObject, InputObject, PointerUpdate, ScrollingFrame?, PointerUpdate?) -> boolean
+-- Widget values of one window, saved in config.json inside its title folder.
+type WidgetStore = {
+	Read: (key: string) -> any,
+	Write: (key: string, value: any) -> (),
+	Claim: (explicit: string?, hint: string?) -> string,
+}
 type Context = {
 	Flat: boolean,
 	Overlay: Frame,
@@ -221,6 +242,7 @@ type Context = {
 	Seed: number,
 	Motion: boolean,
 	HintsEnabled: boolean,
+	Store: WidgetStore?,
 	Adjust: { [GuiObject]: (number) -> () },
 	BeginGesture: BeginGesture,
 	Tweens: typeof(setmetatable({} :: { [Instance]: Tween }, { __mode = "k" })),
@@ -475,16 +497,22 @@ type SettingsValues = { [string]: SettingValue? }
 type SavedSettings = { Windows: { [string]: SettingsValues } }
 type WindowStorage = {
 	Files: FileBridge?,
+	Folder: string,
 	ConfigFolder: string,
 	LayoutPath: string,
 	Layout: SavedLayout,
 	SettingsPath: string,
 	Settings: SavedSettings,
 	Preferences: SettingsValues,
+	ValuesPath: string,
+	Values: { [string]: any },
 }
 
 local LAYOUT_FORMAT = 1
 local LAYOUT_SAVE_DELAY = 0.2
+-- Every window keeps its files in workspace/VellumLib/<Title>/.
+local CONFIG_ROOT = "VellumLib"
+local CONFIG_FORMAT = 1
 
 local function executorEnvironment(): { [string]: any }
 	local loaded, environment = pcall(getfenv, 0)
@@ -639,11 +667,30 @@ local function settingsData(files: FileBridge?, path: string): SavedSettings
 	return data
 end
 
+local valuesCache: { [string]: { [string]: any } } = {}
+
+local function valuesData(files: FileBridge?, path: string): { [string]: any }
+	local cached = valuesCache[path]
+	if cached then return cached end
+	local data: { [string]: any } = {}
+	local decoded = readJson(files, path)
+	local source: any = if decoded ~= nil then (decoded :: any).Values else nil
+	if source == nil then source = decoded end
+	if type(source) == "table" then
+		for field, value in source :: { [string]: any } do
+			if type(field) == "string" and field ~= "Format" then data[field] = value end
+		end
+	end
+	valuesCache[path] = data
+	return data
+end
+
 local function openStorage(title: string, key: string): WindowStorage
 	local files = fileBridge()
-	local folder = pathPart(title)
+	local folder = CONFIG_ROOT .. "/" .. pathPart(title)
 	local configFolder = folder .. "/configs"
 	if files then
+		files.EnsureFolder(CONFIG_ROOT)
 		files.EnsureFolder(folder)
 		files.EnsureFolder(configFolder)
 	end
@@ -673,10 +720,12 @@ local function openStorage(title: string, key: string): WindowStorage
 		settings.Windows[key] = preferences
 		writeJson(files, settingsPath, settings)
 	end
+	local valuesPath = folder .. "/config.json"
 	return {
-		Files = files, ConfigFolder = configFolder,
+		Files = files, Folder = folder, ConfigFolder = configFolder,
 		LayoutPath = layoutPath, Layout = layout,
 		SettingsPath = settingsPath, Settings = settings, Preferences = preferences,
+		ValuesPath = valuesPath, Values = valuesData(files, valuesPath),
 	}
 end
 
@@ -705,6 +754,65 @@ local function settingKey(value: SettingValue?, default: Enum.KeyCode?): Enum.Ke
 		end
 	end
 	return default
+end
+
+-- Widget keys are the visible label (or an explicit Id), so config.json stays readable.
+local function configSlug(hint: string?): string
+	local text = if type(hint) == "string" then hint else ""
+	text = text:gsub("<[^>]*>", ""):gsub("%s+", " ")
+	text = (text:match("^%s*(.-)%s*$") or ""):gsub("%c", "")
+	if text == "" then return "widget" end
+	if #text > 64 then text = text:sub(1, 64) end
+	return text
+end
+
+local function sameList(left: { string }, right: { string }): boolean
+	if #left ~= #right then return false end
+	for index, value in ipairs(left) do
+		if right[index] ~= value then return false end
+	end
+	return true
+end
+
+local function stringList(raw: unknown): { string }?
+	if type(raw) ~= "table" then return nil end
+	local list: { string } = {}
+	for _, value in raw :: { any } do
+		if type(value) ~= "string" then return nil end
+		table.insert(list, value)
+	end
+	return list
+end
+
+local function bindRecord(bind: Keybind): { Key: string?, Button: string? }
+	return { Key = if bind.Key then bind.Key.Name else nil, Button = if bind.Button then bind.Button.Name else nil }
+end
+
+local function decodeBind(raw: unknown): Keybind?
+	if type(raw) ~= "table" then return nil end
+	local record = raw :: { [string]: any }
+	local bind: Keybind = {}
+	if type(record.Key) == "string" then
+		for _, key in Enum.KeyCode:GetEnumItems() do
+			if key.Name == record.Key then bind.Key = key; break end
+		end
+	end
+	if type(record.Button) == "string" then
+		for _, kind in Enum.UserInputType:GetEnumItems() do
+			if kind.Name == record.Button then bind.Button = kind; break end
+		end
+	end
+	if bind.Key == nil and bind.Button == nil then return nil end
+	return bind
+end
+
+-- Restored values reach user callbacks once, so saved state applies to the running app.
+local function notifyRestored(root: GuiObject, callback: unknown, value: unknown)
+	if type(callback) ~= "function" or not root.Parent then return end
+	task.defer(function()
+		if not root.Parent then return end
+		pcall(callback :: (any) -> (), value)
+	end)
 end
 
 local function resolveInk(options: InkOptions, previous: InkSettings): InkSettings
@@ -1232,7 +1340,9 @@ local function createContainer(context: Context, host: Frame, viewport: Scrollin
 
 		local content = frame(panel, "Content", { Position = UDim2.fromOffset(13, 46), Size = UDim2.new(1, -26, 0, 0) })
 		dismissWhenHidden(content)
-		local folded = false
+		local store = context.Store
+		local foldKey = if store then store.Claim(nil, "Fold: " .. title) else nil
+		local folded = if store and foldKey and store.Read(foldKey) == true then true else false
 		local height = 0
 		local function apply()
 			content.Visible = not folded
@@ -1249,6 +1359,7 @@ local function createContainer(context: Context, host: Frame, viewport: Scrollin
 		head.Activated:Connect(function()
 			folded = not folded
 			apply()
+			if store and foldKey then store.Write(foldKey, folded) end
 		end)
 		return createContainer(context, content, viewport, panel, nil)
 	end
@@ -1496,7 +1607,11 @@ local function createContainer(context: Context, host: Frame, viewport: Scrollin
 		})
 		local title = caption(context, control, options.Text, UDim2.fromOffset(trackWidth + 12, 0), UDim2.new(1, -trackWidth - 14, 1, 0))
 		hint(control, options.Hint)
-		local value = options.Default == true
+		local store = context.Store
+		local saveKey = if store then store.Claim(options.Id, options.Text) else nil
+		local saved = if store and saveKey then store.Read(saveKey) else nil
+		local fallback = options.Default == true
+		local value = if type(saved) == "boolean" then saved else fallback
 		local focused = false
 
 		local function updateOutline()
@@ -1521,13 +1636,16 @@ local function createContainer(context: Context, host: Frame, viewport: Scrollin
 			if value == nextValue then return end
 			value = nextValue
 			render(false)
-			if not silent and options.Callback then options.Callback(value) end
+			if silent then return end
+			if store and saveKey then store.Write(saveKey, value) end
+			if options.Callback then options.Callback(value) end
 		end
 		hover(control, function(on)
 			focused = on
 			updateOutline()
 		end)
 		render(true)
+		if value ~= fallback then notifyRestored(control, options.Callback, value) end
 		control.Activated:Connect(function() set(not value) end)
 		return valueHandle(control, function() return value end, set)
 	end
@@ -1567,7 +1685,11 @@ local function createContainer(context: Context, host: Frame, viewport: Scrollin
 		local thumb = diamond(context, track, UDim2.fromScale(0, 0.5), thumbSize, "Bright", thumbRotation)
 		thumb.ZIndex = 8
 		make("UIStroke", thumb, { Thickness = 1, Color = "Text", Transparency = 0.34 }, context)
-		local value = snap(options.Default or min)
+		local store = context.Store
+		local saveKey = if store then store.Claim(options.Id, options.Text) else nil
+		local saved = if store and saveKey then store.Read(saveKey) else nil
+		local fallback = snap(options.Default or min)
+		local value = if type(saved) == "number" and finite(saved) then snap(saved) else fallback
 		hint(hit, options.Hint)
 
 		local function render()
@@ -1582,7 +1704,9 @@ local function createContainer(context: Context, host: Frame, viewport: Scrollin
 			if nextStep == value then return end
 			value = nextStep
 			render()
-			if not silent and options.Callback then options.Callback(value) end
+			if silent then return end
+			if store and saveKey then store.Write(saveKey, value) end
+			if options.Callback then options.Callback(value) end
 		end
 		local function fromPointer(position: Vector2)
 			local width = track.AbsoluteSize.X
@@ -1591,6 +1715,7 @@ local function createContainer(context: Context, host: Frame, viewport: Scrollin
 			end
 		end
 		render()
+		if value ~= fallback then notifyRestored(holder, options.Callback, value) end
 		hover(hit, function(on)
 			tint(if on then "Bright" else "Ink", if on then 0.2 else 0.5)
 		end)
@@ -1630,7 +1755,11 @@ local function createContainer(context: Context, host: Frame, viewport: Scrollin
 		local tint = ink(context, shell)
 		local idleAlpha = if context.Flat then 1 else 0.5
 		tint("Ink", idleAlpha)
-		local value = options.Default or ""
+		local store = context.Store
+		local saveKey = if store then store.Claim(options.Id, options.Text or options.Placeholder) else nil
+		local saved = if store and saveKey then store.Read(saveKey) else nil
+		local fallback = options.Default or ""
+		local value = if type(saved) == "string" then saved else fallback
 		local box: TextBox = make("TextBox", shell, {
 			Name = "Editor",
 			Position = UDim2.fromOffset(10, if multiline then 8 else 0),
@@ -1654,7 +1783,9 @@ local function createContainer(context: Context, host: Frame, viewport: Scrollin
 		local function commit(nextValue: string, silent: boolean?)
 			if value == nextValue then return end
 			value = nextValue
-			if not silent and options.Callback then options.Callback(value) end
+			if silent then return end
+			if store and saveKey then store.Write(saveKey, value) end
+			if options.Callback then options.Callback(value) end
 		end
 		box.Focused:Connect(function()
 			tint("Bright", 0.13)
@@ -1671,6 +1802,7 @@ local function createContainer(context: Context, host: Frame, viewport: Scrollin
 			if box.Parent then commit(box.Text) end
 		end
 		holder.Destroying:Once(function() context.Flushers[holder] = nil end)
+		if value ~= fallback then notifyRestored(holder, options.Callback, value) end
 		return valueHandle(holder, function() return box.Text end, function(nextValue, silent)
 			box.Text = nextValue
 			commit(box.Text, silent)
@@ -1689,6 +1821,10 @@ local function createContainer(context: Context, host: Frame, viewport: Scrollin
 		end
 		load(order)
 		assert(options.Default == nil or available[options.Default], "Vellum: Dropdown Default must be in Options")
+		local store = context.Store
+		local saveKey = if store then store.Claim(options.Id, options.Text) else nil
+		local savedValue = if store and saveKey then store.Read(saveKey) else nil
+		local fallback = options.Default
 
 		local holder = row("Dropdown", 57)
 		local name = fieldLabel(context, holder, options.Text)
@@ -1709,7 +1845,7 @@ local function createContainer(context: Context, host: Frame, viewport: Scrollin
 		hint(opener, options.Hint)
 		local menu, shield = floatingMenu()
 		local entries: { [string]: TextButton } = {}
-		local value: string? = options.Default
+		local value: string? = if type(savedValue) == "string" and available[savedValue] then savedValue else fallback
 		local open, focused = false, false
 
 		local function updateOutline()
@@ -1742,7 +1878,9 @@ local function createContainer(context: Context, host: Frame, viewport: Scrollin
 			if value == nextValue then return end
 			value = nextValue
 			render()
-			if not silent and options.Callback then options.Callback(value) end
+			if silent then return end
+			if store and saveKey then store.Write(saveKey, value) end
+			if options.Callback then options.Callback(value) end
 		end
 		local function populate()
 			for _, entry in pairs(entries) do entry:Destroy() end
@@ -1805,6 +1943,7 @@ local function createContainer(context: Context, host: Frame, viewport: Scrollin
 			shield:Destroy()
 			menu:Destroy()
 		end)
+		if value ~= fallback then notifyRestored(holder, options.Callback, value) end
 		return {
 			Instance = holder,
 			Get = function() return value end,
@@ -1841,7 +1980,19 @@ local function createContainer(context: Context, host: Frame, viewport: Scrollin
 				end
 			end
 		end
-		pick(options.Default)
+		local store = context.Store
+		local saveKey = if store then store.Claim(options.Id, options.Text) else nil
+		local savedValue = stringList(if store and saveKey then store.Read(saveKey) else nil)
+		local fallback = options.Default or {}
+		if savedValue then
+			local allowed: { string } = {}
+			for _, option in ipairs(savedValue) do
+				if available[option] then table.insert(allowed, option) end
+			end
+			pick(allowed)
+		else
+			pick(options.Default)
+		end
 		local function read(): { string }
 			local picked = {}
 			for _, option in ipairs(order) do
@@ -1902,7 +2053,9 @@ local function createContainer(context: Context, host: Frame, viewport: Scrollin
 		local function set(list: { string }, silent: boolean?)
 			pick(list)
 			render()
-			if not silent and options.Callback then options.Callback(read()) end
+			if silent then return end
+			if store and saveKey then store.Write(saveKey, read()) end
+			if options.Callback then options.Callback(read()) end
 		end
 		local function populate()
 			for _, entry in pairs(entries) do entry:Destroy() end
@@ -1933,6 +2086,7 @@ local function createContainer(context: Context, host: Frame, viewport: Scrollin
 						selected[option] = true
 					end
 					render()
+					if store and saveKey then store.Write(saveKey, read()) end
 					if options.Callback then options.Callback(read()) end
 				end)
 			end
@@ -1973,6 +2127,7 @@ local function createContainer(context: Context, host: Frame, viewport: Scrollin
 			shield:Destroy()
 			menu:Destroy()
 		end)
+		if savedValue and not sameList(read(), fallback) then notifyRestored(holder, options.Callback, read()) end
 		return {
 			Instance = holder,
 			Get = function() return read() end,
@@ -2001,7 +2156,11 @@ local function createContainer(context: Context, host: Frame, viewport: Scrollin
 			ZIndex = 2,
 		})
 		local tint = ink(context, button)
-		local value: Keybind = options.Default or {}
+		local store = context.Store
+		local saveKey = if store then store.Claim(options.Id, options.Text) else nil
+		local saved = decodeBind(if store and saveKey then store.Read(saveKey) else nil)
+		local fallback = options.Default or {}
+		local value: Keybind = saved or fallback
 		local capturing, focused = false, false
 		local function describe(): string
 			local key = value.Key
@@ -2022,7 +2181,9 @@ local function createContainer(context: Context, host: Frame, viewport: Scrollin
 			local same = value.Key == nextValue.Key and value.Button == nextValue.Button
 			value = { Key = nextValue.Key, Button = nextValue.Button }
 			render()
-			if not same and not silent and options.Callback then options.Callback(value) end
+			if same or silent then return end
+			if store and saveKey then store.Write(saveKey, bindRecord(value)) end
+			if options.Callback then options.Callback(value) end
 		end
 		local captureConnection = UserInputService.InputBegan:Connect(function(input: InputObject)
 			if not capturing or not holder.Parent then return end
@@ -2053,6 +2214,7 @@ local function createContainer(context: Context, host: Frame, viewport: Scrollin
 		end)
 		hint(button, options.Hint)
 		render()
+		if saved ~= nil then notifyRestored(holder, options.Callback, value) end
 		holder.Destroying:Once(function()
 			captureConnection:Disconnect()
 			context.Flushers[holder] = nil
@@ -2074,7 +2236,11 @@ local function createContainer(context: Context, host: Frame, viewport: Scrollin
 		gradient(context, fill, "Violet", "Purple", 0)
 		hatch(context, fill, 0.86)
 		ink(context, track)
-		local value = bounded(options.Default, 0, 0, 100)
+		local store = context.Store
+		local saveKey = if store then store.Claim(options.Id, options.Text) else nil
+		local saved = if store and saveKey then store.Read(saveKey) else nil
+		local fallback = bounded(options.Default, 0, 0, 100)
+		local value = if type(saved) == "number" and finite(saved) then bounded(saved, fallback, 0, 100) else fallback
 		local function render()
 			readout.Text = string.format("%.0f%%", value)
 		end
@@ -2085,6 +2251,7 @@ local function createContainer(context: Context, host: Frame, viewport: Scrollin
 			if next == value then return end
 			value = next
 			render()
+			if store and saveKey then store.Write(saveKey, value) end
 			if silent then
 				local previous = context.Tweens[fill]
 				if previous then
@@ -2457,7 +2624,9 @@ local function createSettingsMenu(parent: Instance, displayOrder: number, opener
 	local beginGesture, stopGesture = trackPointer(root, connections, function() return not disposed and gui.Enabled end)
 	local context: Context = {
 		Flat = flat, Overlay = panel, Ink = INK_DEFAULTS, Redraw = {}, Seed = 0,
-		Theme = menuTheme(sourceTheme), Paint = {}, Refresh = {}, Motion = false, HintsEnabled = true, Adjust = {}, BeginGesture = beginGesture,
+		Theme = menuTheme(sourceTheme), Paint = {}, Refresh = {}, Motion = false, HintsEnabled = true,
+		-- Settings controls write to the window preferences, never to the widget config.
+		Store = nil, Adjust = {}, BeginGesture = beginGesture,
 		Tweens = setmetatable({} :: { [Instance]: Tween }, { __mode = "k" }), Flushers = {}, Popovers = {}, Hints = {},
 	}
 	local paper = windowPaper(context, panel, false)
@@ -2610,7 +2779,8 @@ function Vellum.CreateWindow(selfOrOptions: (typeof(Vellum) | WindowOptions)?, o
 	local title = config.Title or "vellum"
 	local subtitle = config.Subtitle or (if panelLayout then "" else "SKETCH UI / 01")
 	local persistKey = config.PersistKey or title
-	local storage = if config.Persist == false then nil else openStorage(title, persistKey)
+	-- Every window persists. Its folder is workspace/VellumLib/<Title>/, named after the GUI title.
+	local storage = openStorage(title, persistKey)
 	local preferences: SettingsValues = if storage then storage.Preferences else {}
 	local flat = preferences.Style == "Flat" or (preferences.Style ~= "Ink" and config.Style == "Flat")
 	local hudConfig = config.HUD
@@ -2666,6 +2836,33 @@ function Vellum.CreateWindow(selfOrOptions: (typeof(Vellum) | WindowOptions)?, o
 		preferences[field] = value
 		scheduleSettingsSave()
 	end
+	local pendingConfigSave: thread? = nil
+	local function saveConfigValues()
+		writeJson(storage.Files, storage.ValuesPath, { Format = CONFIG_FORMAT, Values = storage.Values })
+	end
+	local function scheduleConfigSave()
+		if not storage.Files or pendingConfigSave then return end
+		pendingConfigSave = task.delay(LAYOUT_SAVE_DELAY, function()
+			pendingConfigSave = nil
+			if not disposed then saveConfigValues() end
+		end)
+	end
+	local usedKeys: { [string]: number } = {}
+	local store: WidgetStore = {
+		Read = function(key: string): any
+			return storage.Values[key]
+		end,
+		Write = function(key: string, value: any)
+			storage.Values[key] = value
+			scheduleConfigSave()
+		end,
+		Claim = function(explicit: string?, hint: string?): string
+			local base = if type(explicit) == "string" and explicit ~= "" then explicit else configSlug(hint)
+			local count = (usedKeys[base] or 0) + 1
+			usedKeys[base] = count
+			return if count == 1 then base else string.format("%s #%d", base, count)
+		end,
+	}
 	local function hideSettings()
 		if settingsMenu then settingsMenu.SetVisible(false) end
 	end
@@ -2703,7 +2900,7 @@ function Vellum.CreateWindow(selfOrOptions: (typeof(Vellum) | WindowOptions)?, o
 		}, initialInk), Redraw = {}, Seed = 0,
 		Theme = resolveTheme(theme, flat), Paint = {}, Refresh = {},
 		Motion = settingFlag(preferences.Motion, config.Motion ~= false), HintsEnabled = settingFlag(preferences.Hints, true),
-		Adjust = {}, BeginGesture = beginGesture,
+		Store = store, Adjust = {}, BeginGesture = beginGesture,
 		Tweens = setmetatable({} :: { [Instance]: Tween }, { __mode = "k" }),
 		Flushers = {}, Popovers = {}, Hints = {},
 	}
@@ -3195,6 +3392,8 @@ function Vellum.CreateWindow(selfOrOptions: (typeof(Vellum) | WindowOptions)?, o
 			local height = math.clamp(math.round(origin.Y + delta.Y), math.min(headerHeight + 60, limitHeight), limitHeight)
 			desired = Vector2.new(width, height)
 			box.Size = UDim2.fromOffset(width, height)
+			savePreference("WindowWidth", width)
+			savePreference("WindowHeight", height)
 			local shift = (desired - origin) * anchor
 			positionWithin(box, UDim2.new(
 				originPosition.X.Scale, originPosition.X.Offset + math.round(shift.X),
@@ -3262,6 +3461,11 @@ function Vellum.CreateWindow(selfOrOptions: (typeof(Vellum) | WindowOptions)?, o
 			pendingSettingsSave = nil
 			storeSettings(storage)
 		end
+		if pendingConfigSave then
+			task.cancel(pendingConfigSave)
+			pendingConfigSave = nil
+		end
+		saveConfigValues()
 		savePosition()
 		saveHudPosition()
 		stopGesture()
@@ -3301,9 +3505,12 @@ function Vellum.CreateWindow(selfOrOptions: (typeof(Vellum) | WindowOptions)?, o
 		}
 		table.insert(tabs, entry)
 		byName[name] = entry
-		button.Activated:Connect(function() activate(entry) end)
+		button.Activated:Connect(function()
+			activate(entry)
+			savePreference("ActiveTab", entry.Name)
+		end)
 		page.Destroying:Once(function() removeTab(entry, false) end)
-		if not active then activate(entry) else updateCounter() end
+		if not active or preferences.ActiveTab == name then activate(entry) else updateCounter() end
 		return createContainer(context, content, page, page, function() removeTab(entry, true) end)
 	end
 
